@@ -1,0 +1,561 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CNC 팁 교체주기 타이머</title>
+  <meta name="theme-color" content="#0f172a">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' fill='%230f172a'/%3E%3Ctext x='50%25' y='55%25' dominant-baseline='middle' text-anchor='middle' font-size='74' fill='white'%3E%E2%8F%B1%EF%B8%8F%3C/text%3E%3C/svg%3E">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    html, body, #root { height: 100%; }
+    body { background: #f8fafc; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel" data-presets="react" data-plugins="transform-typescript">
+    // App code (TypeScript-in-Babel)
+    const { useEffect, useMemo, useRef, useState } = React;
+
+    type CategoryKey = "외경황삭" | "외경정삭" | "내경황삭" | "내경정삭" | "홈" | "나사";
+
+    interface ToolTimerState {
+      durationMin: number;
+      startAt?: number;
+      pausedAt?: number;
+      pausedAccumMs: number;
+      running: boolean;
+      note?: string;
+      notifiedExpired?: boolean;
+    }
+
+    interface MachineState {
+      id: number;
+      name: string;
+      categories: Record<CategoryKey, ToolTimerState>;
+    }
+
+    interface HistoryEntry {
+      ts: number;
+      machineId: number;
+      machineName: string;
+      category: CategoryKey;
+      action: "start" | "pause" | "resume" | "reset" | "extend" | "restart" | "expire";
+      detail?: string;
+      durationMin?: number;
+      remainingMs?: number;
+    }
+
+    interface AppState {
+      machines: MachineState[];
+      defaultDurationMin: number;
+      categoryDefaults: Record<CategoryKey, number>;
+      soundEnabled: boolean;
+      notifyEnabled: boolean;
+      history: HistoryEntry[];
+      ui: { mobileMode: boolean };
+      ver?: string;
+    }
+
+    const CATEGORY_LIST: CategoryKey[] = ["외경황삭","외경정삭","내경황삭","내경정삭","홈","나사"];
+    const DEFAULT_DURATION_MIN = 240;
+    const STORAGE_KEY = "cnc-tip-timer.singlefile.v1";
+
+    function fmtHMS(ms: number) {
+      const sign = ms < 0 ? "-" : "";
+      const totalSec = Math.max(0, Math.floor(Math.abs(ms) / 1000));
+      const h = Math.floor(totalSec / 3600).toString().padStart(2, "0");
+      const m = Math.floor((totalSec % 3600) / 60).toString().padStart(2, "0");
+      const s = Math.floor(totalSec % 60).toString().padStart(2, "0");
+      return `${sign}${h}:${m}:${s}`;
+    }
+
+    function fmtDateTime(ts: number) {
+      const d = new Date(ts);
+      const y = d.getFullYear();
+      const M = (d.getMonth() + 1).toString().padStart(2, "0");
+      const D = d.getDate().toString().padStart(2, "0");
+      const h = d.getHours().toString().padStart(2, "0");
+      const m = d.getMinutes().toString().padStart(2, "0");
+      const s = d.getSeconds().toString().padStart(2, "0");
+      return `${y}-${M}-${D} ${h}:${m}:${s}`;
+    }
+
+    function clamp(n: number, min: number, max: number) { return Math.min(max, Math.max(min, n)); }
+    function now() { return Date.now(); }
+
+    function calcRemainingMs(t: ToolTimerState) {
+      const durMs = t.durationMin * 60_000;
+      if (!t.startAt) return durMs;
+      const pausedMs = t.pausedAccumMs + (t.pausedAt ? now() - t.pausedAt : 0);
+      const elapsed = now() - t.startAt - pausedMs;
+      return durMs - elapsed;
+    }
+
+    function calcProgress(t: ToolTimerState) {
+      const durMs = t.durationMin * 60_000;
+      const remain = calcRemainingMs(t);
+      return Math.min(1, Math.max(0, 1 - remain / durMs));
+    }
+
+    function makeEmptyTimer(durationMin: number): ToolTimerState {
+      return { durationMin, pausedAccumMs: 0, running: false, notifiedExpired: false };
+    }
+
+    function makeInitialState(): AppState {
+      const categoryDefaults: Record<CategoryKey, number> = CATEGORY_LIST.reduce((acc:any, k:CategoryKey) => {
+        acc[k] = DEFAULT_DURATION_MIN; return acc;
+      }, {} as Record<CategoryKey, number>);
+      const machines: MachineState[] = Array.from({ length: 10 }, (_, i) => {
+        const cats = CATEGORY_LIST.reduce((acc:any, k:CategoryKey) => { acc[k] = makeEmptyTimer(categoryDefaults[k]); return acc; }, {} as Record<CategoryKey, ToolTimerState>);
+        return { id: i + 1, name: \`CNC\${i + 1}\`, categories: cats };
+      });
+      return {
+        machines,
+        defaultDurationMin: DEFAULT_DURATION_MIN,
+        categoryDefaults,
+        soundEnabled: true,
+        notifyEnabled: true,
+        history: [],
+        ui: { mobileMode: typeof window !== "undefined" ? window.innerWidth < 768 : true },
+        ver: "singlefile-v1",
+      };
+    }
+
+    function getPlatform() {
+      const ua = navigator.userAgent || (navigator as any).vendor || "";
+      const isAndroid = /Android/i.test(ua);
+      const isIOS = /iPhone|iPad|iPod/i.test(ua);
+      const isSafari = /^((?!chrome|android).)*safari/i.test(ua);
+      const isChrome = /Chrome/i.test(ua) && !/Edg\\//i.test(ua);
+      return { isAndroid, isIOS, isSafari, isChrome };
+    }
+
+    function usePWASetup() {
+      const [installEvt, setInstallEvt] = useState<any>(null);
+      const [isStandalone, setIsStandalone] = useState<boolean>(false);
+
+      function makeIconDataURL(size: number) {
+        const c = document.createElement("canvas");
+        c.width = size; c.height = size;
+        const ctx = c.getContext("2d")!;
+        ctx.fillStyle = "#0f172a";
+        ctx.fillRect(0,0,size,size);
+        ctx.fillStyle = "#ffffff";
+        ctx.font = Math.floor(size * 0.55) + "px system-ui, -apple-system, Segoe UI, Roboto, Noto Sans KR, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("⏱️", size/2, size/2 + size*0.04);
+        return c.toDataURL("image/png");
+      }
+
+      useEffect(() => {
+        const standalone = (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) || (navigator as any).standalone;
+        setIsStandalone(!!standalone);
+
+        const manifest = {
+          name: "CNC 팁 교체주기 타이머",
+          short_name: "CNC Tip",
+          start_url: ".",
+          scope: ".",
+          display: "standalone",
+          background_color: "#0f172a",
+          theme_color: "#0f172a",
+          icons: [
+            { src: makeIconDataURL(192), sizes: "192x192", type: "image/png", purpose: "any maskable" },
+            { src: makeIconDataURL(512), sizes: "512x512", type: "image/png", purpose: "any maskable" }
+          ]
+        } as const;
+        const blob = new Blob([JSON.stringify(manifest)], { type: "application/manifest+json" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("link");
+        link.rel = "manifest";
+        link.href = url;
+        document.head.appendChild(link);
+
+        if ("serviceWorker" in navigator) {
+          const swCode = "self.addEventListener('install', e=>{self.skipWaiting();});\\n"
+            + "self.addEventListener('activate', e=>{e.waitUntil(self.clients.claim())});\\n"
+            + "self.addEventListener('fetch', e=>{e.respondWith(fetch(e.request).catch(()=>new Response('offline')))})";
+          const swBlob = new Blob([swCode], { type: "text/javascript" });
+          const swUrl = URL.createObjectURL(swBlob);
+          navigator.serviceWorker.register(swUrl).catch(()=>{});
+        }
+
+        const onBIP = (e:any) => { e.preventDefault(); setInstallEvt(e); };
+        window.addEventListener("beforeinstallprompt", onBIP);
+        return () => {
+          window.removeEventListener("beforeinstallprompt", onBIP);
+          document.head.removeChild(link);
+          URL.revokeObjectURL(url);
+        };
+      }, []);
+
+      const promptInstall = async () => {
+        if (!installEvt) return;
+        installEvt.prompt();
+        try { await installEvt.userChoice; } catch {}
+        setInstallEvt(null);
+      };
+
+      return { canInstall: !!installEvt, promptInstall, isStandalone };
+    }
+
+    function useBeep() {
+      const ctxRef = useRef<AudioContext | null>(null);
+      useEffect(() => () => { try { ctxRef.current?.close(); } catch {} }, []);
+      return () => {
+        const Ctx: any = (window as any).AudioContext || (window as any).webkitAudioContext;
+        if (!Ctx) return;
+        const ctx = (ctxRef.current ||= new Ctx());
+        const o = ctx.createOscillator();
+        const g = ctx.createGain();
+        o.type = "sine"; o.frequency.value = 880;
+        o.connect(g); g.connect(ctx.destination);
+        g.gain.setValueAtTime(0.0001, ctx.currentTime);
+        g.gain.exponentialRampToValueAtTime(0.2, ctx.currentTime + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.35);
+        o.start(); o.stop(ctx.currentTime + 0.4);
+      };
+    }
+
+    function toCSV(rows: (string|number)[][]): string {
+      return rows.map(r => r.map((c) => {
+        const s = String(c);
+        const needsQuote = s.includes(",") || s.includes("\\n") || s.includes('"');
+        return needsQuote ? '"' + s.replace(/"/g, '""') + '"' : s;
+      }).join(",")).join("\\n");
+    }
+
+    function exportCSV(rows: (string|number)[][], filename: string) {
+      const csv = toCSV(rows);
+      const blob = new Blob(["\\ufeff" + csv], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = filename; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function downloadJSON(obj:any, filename:string) {
+      const blob = new Blob([JSON.stringify(obj, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = filename; a.click();
+      setTimeout(()=>URL.revokeObjectURL(url), 1000);
+    }
+
+    function openFilePicker(accept = ".json"): Promise<File|null> {
+      return new Promise((resolve) => {
+        const input = document.createElement("input");
+        input.type = "file"; input.accept = accept;
+        input.onchange = () => resolve(input.files && input.files[0] ? input.files[0] : null);
+        input.click();
+      });
+    }
+
+    async function readTextFile(file: File) {
+      return new Promise<string>((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result || ""));
+        fr.onerror = reject;
+        fr.readAsText(file);
+      });
+    }
+
+    function useRafTick() {
+      const [, setTick] = useState(0);
+      useEffect(() => {
+        let raf = 0 as any;
+        const loop = () => { setTick((t) => (t + 1) % 1000000); raf = requestAnimationFrame(loop); };
+        raf = requestAnimationFrame(loop);
+        return () => cancelAnimationFrame(raf);
+      }, []);
+      return [0] as const; // 값은 쓰지 않고 렌더 트리거 용
+    }
+
+    function CategoryRow({ label, timer, onChange, onAction, mobile }:{ label:string; timer:ToolTimerState; onChange:(t:ToolTimerState)=>void; onAction:(a:HistoryEntry["action"], d?:string, next?:ToolTimerState)=>void; mobile:boolean; }) {
+      const remain = calcRemainingMs(timer);
+      const progress = calcProgress(timer);
+      const urgent = timer.running && remain <= 15 * 60_000;
+      const expired = timer.running && remain <= 0;
+      useRafTick();
+      return (
+        <div className={\`rounded-xl border \${mobile ? "p-2" : "p-3"} \${expired ? "border-red-400 bg-red-50" : (urgent ? "border-amber-300 bg-amber-50" : "border-slate-200")}\`}>
+          <div className="flex items-center justify-between gap-3">
+            <div className={\`\${mobile ? "min-w-[68px] text-sm" : "min-w-[82px]"} font-medium\`}>{label}</div>
+            <div className="flex-1">
+              <div className={\`rounded-full overflow-hidden \${mobile ? "h-3" : "h-2"} bg-slate-100\`}>
+                <div className={\`h-full \${expired ? "bg-red-400" : (urgent ? "bg-amber-400" : "bg-slate-400")}\`} style={{ width: \`\${progress * 100}%\` }} />
+              </div>
+              <div className={\`\${mobile ? "mt-1 text-[11px]" : "mt-1 text-xs"} text-slate-600\`}>{timer.running ? (expired ? "만료됨" : \`\${fmtHMS(remain)} 남음\`) : "대기중"}</div>
+            </div>
+            <div className="flex items-center gap-2">
+              <input type="number" className={\`\${mobile ? "w-18 text-sm" : "w-20 text-sm"} rounded-md border px-2 py-1\`} value={timer.durationMin} min={10} step={10} onChange={(e:any) => { const v = clamp(parseInt(e.target.value || "0"), 1, 9999); const next = { ...timer, durationMin: v }; onChange(next); }} title="교체 주기(분)" />
+            </div>
+          </div>
+          <div className={\`mt-2 flex flex-wrap items-center \${mobile ? "gap-1.5" : "gap-2"}\`}>
+            {!timer.running ? (
+              <button className={\`\${mobile ? "text-sm px-3 py-2" : "text-sm px-3 py-1"} rounded-lg bg-slate-900 text-white\`} onClick={() => { const next = { ...timer, startAt: now(), pausedAt: undefined, pausedAccumMs: 0, running: true, notifiedExpired: false }; onChange(next); onAction("start", "타이머 시작", next); }}>교체 완료 ▶ 시작</button>
+            ) : (
+              <div className="flex flex-wrap gap-1.5 md:gap-2">
+                <button className={\`\${mobile ? "px-3 py-2" : "px-3 py-1"} rounded-lg bg-slate-800 text-white text-sm\`} onClick={() => { const next = { ...timer, startAt: now(), pausedAt: undefined, pausedAccumMs: 0, running: true, notifiedExpired: false }; onChange(next); onAction("restart", "지금 시점으로 재시작", next); }} title="지금 시점으로 재시작">재시작</button>
+                {!timer.pausedAt ? (
+                  <button className={\`\${mobile ? "px-3 py-2" : "px-3 py-1"} rounded-lg bg-slate-100 text-sm\`} onClick={() => { const next = { ...timer, pausedAt: now() }; onChange(next); onAction("pause", "일시정지", next); }}>일시정지</button>
+                ) : (
+                  <button className={\`\${mobile ? "px-3 py-2" : "px-3 py-1"} rounded-lg bg-slate-100 text-sm\`} onClick={() => { const next = { ...timer, pausedAccumMs: timer.pausedAccumMs + (now() - (timer.pausedAt || now())), pausedAt: undefined }; onChange(next); onAction("resume", "재개", next); }}>재개</button>
+                )}
+                <button className={\`\${mobile ? "px-3 py-2" : "px-3 py-1"} rounded-lg bg-slate-100 text-sm\`} onClick={() => { const next = { ...makeEmptyTimer(timer.durationMin) }; onChange(next); onAction("reset", "타이머 초기화", next); }}>초기화</button>
+                <button className={\`\${mobile ? "px-3 py-2" : "px-3 py-1"} rounded-lg bg-slate-100 text-sm\`} onClick={() => { const next = { ...timer, durationMin: timer.durationMin + 30 }; onChange(next); onAction("extend", "+30분 연장", next); }}>+30분 연장</button>
+              </div>
+            )}
+            <input type="text" placeholder="비고" value={timer.note || ""} onChange={(e:any) => onChange({ ...timer, note: e.target.value })} className={\`ml-auto \${mobile ? "w-full" : "w-full md:w-60"} rounded-md border px-2 py-2 text-sm\`} />
+          </div>
+        </div>
+      );
+    }
+
+    function MachineCard({ machine, onChange, onLog, mobile }:{ machine:MachineState; onChange:(u:(m:MachineState)=>MachineState)=>void; onLog:(e:HistoryEntry)=>void; mobile:boolean; }) {
+      return (
+        <div className={\`bg-white rounded-2xl shadow \${mobile ? "p-3" : "p-4"}\`}>
+          <div className="mb-2 md:mb-3 flex items-center justify-between">
+            <h2 className={\`\${mobile ? "text-base" : "text-lg"} font-semibold\`}>{machine.name}</h2>
+            <div className="flex gap-2">
+              <button className="text-xs rounded-lg bg-slate-100 px-2 py-1" onClick={() => onChange((m)=>({ ...m, categories: Object.fromEntries(CATEGORY_LIST.map((k)=>[k, makeEmptyTimer(m.categories[k].durationMin)])) as Record<CategoryKey, ToolTimerState> }))}>초기화</button>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 gap-2 md:gap-3">
+            {CATEGORY_LIST.map((key)=> (
+              <CategoryRow key={key} label={key} timer={machine.categories[key]} onChange={(t)=>onChange((m)=>({ ...m, categories: { ...m.categories, [key]: t } }))} onAction={(action, detail, nextTimer)=>onLog({ ts: now(), machineId: machine.id, machineName: machine.name, category: key as CategoryKey, action, detail, durationMin: nextTimer?.durationMin, remainingMs: calcRemainingMs(nextTimer || machine.categories[key]) })} mobile={mobile} />
+            ))}
+          </div>
+        </div>
+      );
+    }
+
+    function InstallHelpModal({ open, onClose }:{ open:boolean; onClose:()=>void; }) {
+      const { isAndroid, isIOS } = getPlatform();
+      if (!open) return null;
+      return (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="absolute inset-0 bg-black/40" onClick={onClose} />
+          <div className="relative w-full max-w-lg bg-white rounded-2xl shadow-xl p-5">
+            <div className="flex items-start justify-between mb-3">
+              <h3 className="text-lg font-semibold">설치 안내(PWA)</h3>
+              <button onClick={onClose} className="rounded-full px-2 py-1 text-slate-500 hover:bg-slate-100">닫기</button>
+            </div>
+            <div className="text-sm text-slate-700 space-y-2">
+              <p>이 앱은 홈 화면에 설치하여 인터넷 연결이 불안정해도 사용할 수 있습니다.</p>
+              {isAndroid && (
+                <ol className="list-decimal ml-5 space-y-1">
+                  <li>Chrome에서 우측 상단 <b>⋮</b> 메뉴를 탭합니다.</li>
+                  <li><b>앱 설치</b> 또는 <b>홈 화면에 추가</b>를 선택합니다.</li>
+                  <li>지시에 따라 설치를 완료하세요.</li>
+                </ol>
+              )}
+              {!isAndroid && isIOS && (
+                <ol className="list-decimal ml-5 space-y-1">
+                  <li>Safari 하단의 <b>공유</b> 아이콘(↑)을 탭합니다.</li>
+                  <li><b>홈 화면에 추가</b>를 선택합니다.</li>
+                  <li>이름을 확인하고 <b>추가</b>를 탭합니다.</li>
+                </ol>
+              )}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    function App() {
+      const [state, setState] = useState<AppState>(() => {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY);
+          if (raw) return JSON.parse(raw) as AppState;
+        } catch {}
+        return makeInitialState();
+      });
+
+      const [showInstallHelp, setShowInstallHelp] = useState(false);
+      const tick = useRafTick();
+      const beep = useBeep();
+      const { canInstall, promptInstall, isStandalone } = usePWASetup();
+
+      useEffect(() => { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }, [state]);
+
+      useEffect(() => {
+        if (state.notifyEnabled && "Notification" in window && Notification.permission === "default") {
+          Notification.requestPermission();
+        }
+      }, [state.notifyEnabled]);
+
+      useEffect(() => {
+        const expired: { m: MachineState; key: CategoryKey }[] = [];
+        const updates: { mid: number; key: CategoryKey; patch: Partial<ToolTimerState> }[] = [];
+        for (const m of state.machines) {
+          for (const key of CATEGORY_LIST) {
+            const t = m.categories[key];
+            if (t.running && calcRemainingMs(t) <= 0 && !t.notifiedExpired) {
+              expired.push({ m, key });
+              updates.push({ mid: m.id, key, patch: { notifiedExpired: true } });
+            }
+          }
+        }
+        if (expired.length) {
+          if (state.soundEnabled) beep();
+          if (state.notifyEnabled && "Notification" in window && Notification.permission === "granted") {
+            for (const e of expired) {
+              try { new Notification(\`교체 알림 • \${e.m.name} • \${e.key}\`, { body: "설정한 교체 시간이 도달했습니다." }); } catch {}
+            }
+          }
+          setState((s) => ({
+            ...s,
+            machines: s.machines.map((mm) => {
+              const patches = updates.filter(u => u.mid === mm.id);
+              if (!patches.length) return mm;
+              const cats = { ...mm.categories } as Record<CategoryKey, ToolTimerState>;
+              for (const p of patches) { cats[p.key] = { ...cats[p.key], ...p.patch }; }
+              return { ...mm, categories: cats };
+            }),
+            history: [
+              ...s.history,
+              ...expired.map(e => ({ ts: now(), machineId: e.m.id, machineName: e.m.name, category: e.key, action: "expire", remainingMs: 0, durationMin: e.m.categories[e.key].durationMin } as HistoryEntry)),
+            ],
+          }));
+        }
+      }, [tick]);
+
+      const setAllDurationsLegacy = (minutes: number) => {
+        const min = clamp(minutes, 1, 9999);
+        setState((s) => ({
+          ...s,
+          defaultDurationMin: min,
+          categoryDefaults: CATEGORY_LIST.reduce((acc:any, k:CategoryKey) => { acc[k] = min; return acc; }, {} as Record<CategoryKey, number>),
+        }));
+      };
+
+      const applyCategoryDefaultsToAllTimers = () => {
+        if (!confirm("현재 카테고리별 기본 주기를 10대 전체 타이머에 적용할까요?")) return;
+        setState((s) => ({
+          ...s,
+          machines: s.machines.map((m) => ({
+            ...m,
+            categories: Object.fromEntries(
+              CATEGORY_LIST.map((k) => [k, { ...m.categories[k], durationMin: s.categoryDefaults[k] }])
+            ) as Record<CategoryKey, ToolTimerState>,
+          })),
+        }));
+      };
+
+      const exportHistory = () => {
+        const header = ["일시","설비","카테고리","행동","설정주기(분)","남은시간(초)","비고"];
+        const rows = [header, ...state.history.map(h => [
+          fmtDateTime(h.ts), h.machineName, h.category, h.action, h.durationMin ?? "", typeof h.remainingMs === "number" ? Math.floor(h.remainingMs/1000) : "", h.detail ?? ""
+        ])];
+        exportCSV(rows, \`cnc_tip_history_\${new Date().toISOString().slice(0,10)}.csv\`);
+      };
+
+      const backupJSON = () => {
+        const payload = { ...state, backupAt: new Date().toISOString() };
+        downloadJSON(payload, \`cnc_tip_backup_\${new Date().toISOString().replace(/[:]/g,"-").slice(0,19)}.json\`);
+      };
+
+      const restoreJSON = async () => {
+        const file = await openFilePicker(".json");
+        if (!file) return;
+        try {
+          const text = await readTextFile(file);
+          const data = JSON.parse(text);
+          if (!data || !data.machines || !data.categoryDefaults) throw new Error("형식이 올바르지 않습니다.");
+          if (!confirm("현재 상태를 선택한 백업 파일로 덮어쓰시겠습니까?")) return;
+          setState(data as AppState);
+          alert("복원이 완료되었습니다.");
+        } catch (e:any) {
+          alert("복원 중 오류가 발생했습니다: " + (e?.message || e));
+        }
+      };
+
+      const gridClass = state.ui.mobileMode ? "grid-cols-1" : "md:grid-cols-2 xl:grid-cols-3";
+
+      return (
+        <div className="min-h-screen bg-slate-50 p-3 md:p-8">
+          <header className="sticky top-0 z-10 backdrop-blur supports-[backdrop-filter]:bg-white/70 bg-white/90 border-b mb-4 px-2 md:px-0 py-2">
+            <div className="flex flex-col gap-2 md:flex-row md:items-end md:justify-between">
+              <div>
+                <h1 className="text-xl md:text-3xl font-bold">CNC 팁 교체주기 타이머</h1>
+                <p className="text-slate-600 mt-0.5 md:mt-1 text-xs md:text-sm">10대 설비 × 6개 공구 • 카테고리별 기본 주기 • 히스토리/CSV • PWA 설치/오프라인 • 백업/복원</p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-2 bg-white rounded-xl shadow px-3 py-2 text-sm">
+                  <input type="checkbox" checked={state.ui.mobileMode} onChange={(e:any)=>setState(s=>({...s, ui:{...s.ui, mobileMode:e.target.checked}}))} />
+                  <span>모바일 최적화 모드</span>
+                </label>
+                <button onClick={()=>setShowInstallHelp(true)} className="rounded-xl bg-slate-100 px-4 py-2 text-sm shadow">설치 안내</button>
+                <button onClick={backupJSON} className="rounded-xl bg-emerald-600 text-white px-4 py-2 text-sm shadow">백업(JSON)</button>
+                <button onClick={restoreJSON} className="rounded-xl bg-emerald-100 px-4 py-2 text-sm shadow">복원(JSON)</button>
+                {canInstall && (
+                  <button onClick={promptInstall} className="rounded-xl bg-indigo-600 text-white px-4 py-2 text-sm shadow">앱 설치(PWA)</button>
+                )}
+              </div>
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <label className="flex items-center gap-2 bg-white rounded-xl shadow px-3 py-2">
+                <span className="text-sm text-slate-600">(레거시) 전체 기본 주기</span>
+                <input type="number" className="w-24 rounded-md border px-2 py-1" min={10} step={10} value={state.defaultDurationMin} onChange={(e:any) => setAllDurationsLegacy(parseInt(e.target.value || "0"))} />
+              </label>
+              <button onClick={exportHistory} className="rounded-xl bg-slate-100 px-4 py-2 shadow">히스토리 CSV</button>
+              <label className="flex items-center gap-2 bg-white rounded-xl shadow px-3 py-2">
+                <input type="checkbox" checked={state.soundEnabled} onChange={(e:any) => setState((s) => ({ ...s, soundEnabled: e.target.checked }))} />
+                <span className="text-sm">사운드</span>
+              </label>
+              <label className="flex items-center gap-2 bg-white rounded-xl shadow px-3 py-2">
+                <input type="checkbox" checked={state.notifyEnabled} onChange={(e:any) => setState((s) => ({ ...s, notifyEnabled: e.target.checked }))} />
+                <span className="text-sm">브라우저 알림</span>
+              </label>
+            </div>
+          </header>
+
+          <section className="mb-3 md:mb-6 bg-white rounded-2xl shadow p-3 md:p-4">
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="font-semibold">카테고리별 기본 주기(분)</h3>
+              <button onClick={applyCategoryDefaultsToAllTimers} className="rounded-lg bg-slate-900 text-white px-3 py-1 text-sm">전체 타이머에 적용</button>
+            </div>
+            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2">
+              {CATEGORY_LIST.map((k) => (
+                <label key={k} className="flex items-center gap-2 border rounded-lg px-3 py-2">
+                  <span className="text-sm min-w-[72px]">{k}</span>
+                  <input type="number" min={10} step={10} className="w-24 rounded-md border px-2 py-1 text-sm" value={state.categoryDefaults[k]} onChange={(e:any) => { const v = clamp(parseInt(e.target.value || "0"), 1, 9999); setState((s) => ({ ...s, categoryDefaults: { ...s.categoryDefaults, [k]: v } })); }} />
+                </label>
+              ))}
+            </div>
+            <p className="text-xs text-slate-500 mt-2">※ 개별 타이머의 주기 숫자는 독립적으로 수정 가능합니다. 이 바의 "전체 타이머에 적용"을 눌러야 일괄 반영됩니다.</p>
+          </section>
+
+          <div className={\`grid gap-3 md:gap-6 \${gridClass}\`}>
+            {state.machines.map((m) => (
+              <MachineCard key={m.id} machine={m} onChange={(updater)=>setState((s)=>({ ...s, machines: s.machines.map((mm)=> (mm.id === m.id ? updater(mm) : mm)) }))} onLog={(e)=>setState((s)=>({ ...s, history:[...s.history, e] }))} mobile={state.ui.mobileMode} />
+            ))}
+          </div>
+
+          {state.ui.mobileMode && (
+            <div className="sticky bottom-2 mt-4 flex justify-center">
+              <div className="rounded-full bg-slate-900 text-white text-xs px-4 py-2 shadow">모바일 모드: 더 큰 버튼과 1열 레이아웃</div>
+            </div>
+          )}
+
+          <footer className="mt-6 md:mt-8 text-center text-xs text-slate-500 pb-6">
+            현장 간편 운용 • 자동 저장(LocalStorage) • 만료 시 사운드/알림 • 카테고리별 기본주기 • 히스토리/CSV • PWA 설치 지원 • 백업/복원(JSON)
+          </footer>
+
+          <InstallHelpModal open={showInstallHelp} onClose={()=>setShowInstallHelp(false)} />
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")!).render(<App />);
+  </script>
+</body>
+</html>
